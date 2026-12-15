@@ -1,0 +1,9 @@
+[Unit]
+Description=Acomodar series cuando llega algo a peliculas/
+
+[Path]
+PathChanged=/srv/datos/media/peliculas
+Unit=organizar-series.service
+
+[Install]
+WantedBy=multi-user.target

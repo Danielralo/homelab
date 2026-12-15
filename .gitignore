@@ -1,0 +1,12 @@
+# Nunca subir secretos ni datos
+.env
+*.session
+*.session-journal
+rclone.conf
+*.db
+*.sqlite3
+*.log
+*.bak
+__pycache__/
+venv/
+serie_activa.json

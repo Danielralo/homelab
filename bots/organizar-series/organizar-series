@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""
+Mueve episodios de series que caen en la carpeta de películas a la de series,
+con la estructura que Jellyfin espera:
+
+  peliculas/American_Horror_Story_S02E05_720p (1).mkv
+  -> series/American Horror Story/Season 02/American_Horror_Story_S02E05_720p (1).mkv
+
+También mueve los subtítulos (.srt, .ass, ...) del mismo episodio.
+Solo toca archivos que lleven 2+ minutos sin cambiar (para no mover uno a medio bajar).
+
+Además (2026-12-12): archivos sin nombre de serie tipo "Capítulo 05 - Título.mp4",
+"Capítulo_05_Título.mp4" o "Cap 05 ..." se mandan a la SERIE ACTIVA:
+  1. la del bot de películas (~/bot_jellyfin/serie_activa.json), si hay una;
+  2. si no, la de ~/bots/serie-por-defecto.txt (primera línea que no empiece con #).
+Quedan como  series/<Serie>/Season NN/<Serie> - SNNEMM.ext  (temporada de serie_activa.json,
+o 1), junto con sus .srt/.ass/.nfo del mismo nombre. Nunca sobrescribe: si ya existe ese
+capítulo lo deja donde está y lo anota. Cada movimiento queda en
+~/bots/organizar-series-registro.jsonl (para deshacer).
+
+Además (2026-12-12, v3): los episodios con SxxEyy o NxNN y el nombre de la serie delante
+("The.Boys.2019.S03E03.720p.WEBRip.x265-PSA.mkv") quedan como
+  series/<Serie>/Season NN/<Serie> - SNNENN.ext
+(puntos/guiones bajos a espacios, sin año ni etiquetas; reusa la carpeta de la serie aunque
+cambien mayúsculas o el año). Sus acompañantes (mismo nombre base + ".", p. ej. .es.srt, .nfo)
+se mueven y renombran con él conservando el sufijo de idioma. Nunca sobrescribe; todo va al
+registro. Al terminar avisa a Jellyfin de rutas viejas (borradas) y nuevas, con la clave de
+JELLYFIN_API_KEY o, si está vacía, la del bot de películas (nunca se imprime).
+
+Además (2026-12-13): si delante del SxxEyy solo hay una etiqueta de grupo
+("[TIF]_S01_E08_The_Mentalist_720p_10bit.mkv"), toma el nombre de la serie de DESPUÉS
+del episodio, siempre que lo siga una etiqueta de release (720p, x265...) o que la serie
+ya exista. Un título de capítulo ("S02E05 - Título.mkv") no se toma como serie.
+
+Uso: organizar-series            (mueve)
+     organizar-series --prueba   (solo muestra lo que haría)
+"""
+import os
+import re
+import shutil
+import sys
+import time
+import urllib.request
+import json
+import fcntl
+
+PELICULAS = os.environ.get("PELICULAS_DIR", "/srv/datos/media/peliculas")
+SERIES = os.environ.get("SERIES_DIR", "/srv/datos/media/series")
+MIN_EDAD = 120  # segundos sin modificarse
+EXTS = {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".webm", ".ts",
+        ".srt", ".ass", ".ssa", ".sub", ".vtt", ".idx"}
+
+SERIE_ACTIVA_JSON = os.path.expanduser(os.environ.get("SERIE_ACTIVA_JSON", "~/bot_jellyfin/serie_activa.json"))
+SERIE_POR_DEFECTO = os.path.expanduser(os.environ.get("SERIE_POR_DEFECTO", "~/bots/serie-por-defecto.txt"))
+# Reglas "<Serie>: <temporada> empieza en <capítulo>" para numeración corrida (Capítulo 50 -> S02E01)
+TEMPORADAS = os.path.expanduser(os.environ.get("TEMPORADAS", "~/bots/temporadas.txt"))
+REGISTRO = os.path.expanduser(os.environ.get("ORGANIZAR_REGISTRO", "~/bots/organizar-series-registro.jsonl"))
+VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".webm", ".ts"}
+# "Capítulo 05 - ...", "Capítulo_05_...", "Capitulo 5", "Cap 05", "Cap. 5" (al inicio del nombre)
+CAP_RE = re.compile(r"(?i)^\s*(?:cap[ií]tulo|cap\.?)[ ._\-#]*0*(\d{1,3})(?!\d)")
+
+# S02E05, s2e5, S02E05E06, 2x05
+EP_RE = re.compile(r"(?i)(?:^|[ ._\-\[(])(?:s(\d{1,2})[ ._\-]?e(\d{1,3})|(\d{1,2})x(\d{2,3}))(?=$|[ ._\-\])e])")
+
+
+def limpiar_nombre(crudo):
+    n = re.sub(r"[._]+", " ", crudo)
+    n = re.sub(r"[\[(][^\])]*[\])]", " ", n)       # quita [grupo] y (1)
+    n = re.sub(r"[\s\-]+$", "", n).strip(" -")
+    n = re.sub(r"\s+", " ", n)
+    # etiquetas de release que a veces van antes del SxxEyy
+    n = re.sub(r"(?i)\b(?:720p|1080p|2160p|480p|4k|web[ -]?dl|webrip|bluray|brrip|hdtv|x26[45]|h ?26[45]|hevc|10bit)\b.*$", "", n).strip(" -")
+    n = sin_anio(n)                                  # "The Boys 2019" -> "The Boys"
+    n = re.sub(r"\s+", " ", n).strip(" -")
+    return n.title() if n.islower() or n.isupper() else n
+
+
+def clave(s):
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def sin_anio(n):
+    return re.sub(r"\s*\(?\b(?:19|20)\d{2}\b\)?\s*$", "", n).strip()
+
+
+def carpeta_serie(nombre):
+    """Reusa una carpeta existente si es la misma serie (ignora mayúsculas, puntos, año)."""
+    os.makedirs(SERIES, exist_ok=True)
+    k = clave(sin_anio(nombre))
+    for d in sorted(os.listdir(SERIES)):
+        if os.path.isdir(os.path.join(SERIES, d)) and clave(sin_anio(d)) == k:
+            return d
+    return nombre
+
+
+CAMBIOS = []  # (ruta_vieja, ruta_nueva) de esta corrida, para avisar a Jellyfin
+
+
+def clave_jellyfin():
+    key = os.environ.get("JELLYFIN_API_KEY", "").strip()
+    if key:
+        return key
+    try:  # misma clave que usa el bot de películas (no se imprime)
+        with open(os.path.expanduser("~/bot_jellyfin/bot_reenvio.py"), encoding="utf-8") as f:
+            m = re.search(r"^JELLYFIN_API_KEY\s*=\s*[\"']([^\"']*)", f.read(), re.M)
+        return m.group(1) if m else ""
+    except OSError:
+        return ""
+
+
+def avisar_jellyfin():
+    key = clave_jellyfin()
+    if not key:
+        print("Jellyfin: sin clave, no aviso")
+        return
+    url = os.environ.get("JELLYFIN_URL", "http://127.0.0.1:8096").rstrip("/")
+    host, cont = "/srv/datos/media", os.environ.get("JELLYFIN_MEDIA", "/media")
+    ups = []
+    for viejo, nuevo in CAMBIOS:
+        ups.append({"Path": viejo.replace(host, cont, 1), "UpdateType": "Deleted"})
+        ups.append({"Path": nuevo.replace(host, cont, 1), "UpdateType": "Created"})
+    try:
+        req = urllib.request.Request(f"{url}/Library/Media/Updated", method="POST",
+                                     data=json.dumps({"Updates": ups}).encode(),
+                                     headers={"Authorization": f'MediaBrowser Token="{key}"',
+                                              "Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=15)
+        print(f"Jellyfin: avisado de {len(CAMBIOS)} movimientos")
+    except Exception as e:
+        print(f"Jellyfin: no se pudo avisar ({e.__class__.__name__}: {getattr(e, 'code', e)})")
+
+
+def serie_activa():
+    """(serie, temporada) de serie_activa.json del bot o de serie-por-defecto.txt; None si no hay."""
+    try:
+        with open(SERIE_ACTIVA_JSON, encoding="utf-8") as f:
+            datos = json.load(f)
+        for v in datos.values():
+            if isinstance(v, dict) and v.get("serie"):
+                return v["serie"], int(v.get("temporada") or 1)
+            if isinstance(v, str) and v.strip():
+                return v.strip(), 1
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(SERIE_POR_DEFECTO, encoding="utf-8") as f:
+            for linea in f:
+                linea = linea.strip()
+                if linea and not linea.startswith("#"):
+                    return linea, 1
+    except OSError:
+        pass
+    return None
+
+
+def reglas_temporadas(serie):
+    """[(inicio, temporada), ...] ordenado, para esa serie, según temporadas.txt."""
+    reglas = []
+    try:
+        with open(TEMPORADAS, encoding="utf-8") as f:
+            for linea in f:
+                linea = linea.split("#", 1)[0].strip()
+                m = re.match(r"(?i)^(.+?)\s*:\s*(\d{1,2})\s+empieza\s+en\s+(\d{1,4})$", linea)
+                if m and clave(m.group(1)) == clave(serie):
+                    reglas.append((int(m.group(3)), int(m.group(2))))
+    except OSError:
+        pass
+    return sorted(reglas)
+
+
+def temporada_y_episodio(num, serie, temporada_base):
+    """Capítulo corrido -> (temporada, episodio) con las reglas; sin regla aplicable, (temporada_base, num)."""
+    elegido = None
+    for inicio, temporada in reglas_temporadas(serie):
+        if inicio <= num:
+            elegido = (temporada, num - inicio + 1)
+    return elegido or (temporada_base, num)
+
+
+def registrar(de, a):
+    CAMBIOS.append((de, a))
+    with open(REGISTRO, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"fecha": time.strftime("%Y-%m-%d %H:%M:%S"), "de": de, "a": a}, ensure_ascii=False) + "\n")
+
+
+def acomodar_capitulos(prueba, ahora):
+    """Mueve "Capítulo NN ..." de peliculas/ (solo la raíz) a la serie activa."""
+    movidos = 0
+    try:
+        archivos = sorted(os.listdir(PELICULAS))
+    except OSError:
+        return 0
+    capitulos = [f for f in archivos
+                 if os.path.splitext(f)[1].lower() in VIDEO_EXTS and CAP_RE.match(f)
+                 and not EP_RE.search(os.path.splitext(f)[0])
+                 and os.path.isfile(os.path.join(PELICULAS, f))]
+    if not capitulos:
+        return 0
+    activa = serie_activa()
+    if not activa:
+        for f in capitulos:
+            print(f"?? capítulo sin serie activa (ni serie_activa.json ni serie-por-defecto.txt): {f}")
+        return 0
+    serie, temporada_base = activa
+    serie = carpeta_serie(serie)
+    for f in capitulos:
+        ruta = os.path.join(PELICULAS, f)
+        base, ext = os.path.splitext(f)
+        acompanantes = [a for a in archivos if a != f and a.startswith(base + ".")
+                        and os.path.isfile(os.path.join(PELICULAS, a))]
+        try:
+            edades = [ahora - os.path.getmtime(os.path.join(PELICULAS, x)) for x in [f] + acompanantes]
+        except FileNotFoundError:
+            continue
+        if min(edades) < MIN_EDAD:
+            continue  # el video o sus subtítulos todavía se están escribiendo
+        num = int(CAP_RE.match(f).group(1))
+        temporada, episodio = temporada_y_episodio(num, serie, temporada_base)
+        destino_dir = os.path.join(SERIES, serie, f"Season {temporada:02d}")
+        nuevo = f"{serie} - S{temporada:02d}E{episodio:02d}"
+        destino = os.path.join(destino_dir, nuevo + ext.lower())
+        if os.path.exists(destino):
+            print(f"ya existe, lo dejo en peliculas/: {f}  (ya hay {serie}/Season {temporada:02d}/{nuevo}{ext.lower()})")
+            continue
+        print(f"{'[prueba] ' if prueba else ''}{f}  ->  {serie}/Season {temporada:02d}/{nuevo}{ext.lower()}")
+        if prueba:
+            for a in acompanantes:
+                print(f"[prueba]    {a}  ->  {nuevo}{a[len(base):]}")
+            movidos += 1
+            continue
+        os.makedirs(destino_dir, exist_ok=True)
+        os.rename(ruta, destino)
+        registrar(ruta, destino)
+        movidos += 1
+        for a in acompanantes:
+            origen = os.path.join(PELICULAS, a)
+            dest_a = os.path.join(destino_dir, nuevo + a[len(base):])
+            if os.path.exists(dest_a):
+                print(f"ya existe, lo dejo en peliculas/: {a}")
+                continue
+            os.rename(origen, dest_a)
+            registrar(origen, dest_a)
+            print(f"    {a}  ->  {os.path.basename(dest_a)}")
+    return movidos
+
+
+SUFIJO_RE = re.compile(r"(?i)^(?:[a-z]{2,3}(?:-[a-z0-9]{2,4})?|sdh|forced|cc|hi|default|\d)$")
+
+
+def sufijo_idioma(base_sub):
+    """'Show.S01E02.720p.WEB.es-MX' -> '.es-MX' (solo códigos de idioma/flags al final)."""
+    partes = base_sub.split(".")
+    suf = []
+    while len(partes) > 1 and SUFIJO_RE.match(partes[-1]) and len(suf) < 3:
+        suf.insert(0, partes.pop())
+    return ("." + ".".join(suf)) if suf else ""
+
+
+TAG_RELEASE = re.compile(r"(?i)(?:^|[ ._\-\[(])(?:480p|576p|720p|1080p|2160p|4k|x26[45]|h\.?26[45]|hevc|10bit|web[ ._-]?dl|webrip|bluray|brrip|hdtv|dvdrip|aac|ddp?5\.1)(?=$|[ ._\-\])])")
+
+
+def nombre_despues(base, m):
+    """Nombre de la serie DESPUÉS del SxxEyy, solo si es seguro:
+    - delante solo hay una etiqueta de grupo ("[TIF]", "(Grupo)") o nada, y
+    - el nombre termina justo donde empieza una etiqueta de release (720p, x265, 10bit...)
+      o coincide con una serie que ya existe en series/.
+    Así "S02E05 - Título del capítulo.mkv" NO se toma como nombre de serie."""
+    antes = re.sub(r"[\[(][^\])]*[\])]", "", base[:m.start()]).strip(" ._-")
+    if antes:
+        return ""
+    resto = base[m.end():]
+    t = TAG_RELEASE.search(resto)
+    candidato = limpiar_nombre(resto[:t.start()] if t else resto)
+    if not candidato or not re.search(r"[A-Za-z]", candidato):
+        return ""
+    existe = carpeta_serie(candidato) != candidato or os.path.isdir(os.path.join(SERIES, candidato))
+    return candidato if (t or existe) else ""
+
+
+def main():
+    prueba = "--prueba" in sys.argv
+    movidos = 0
+    ahora = time.time()
+    for raiz, _dirs, archivos in os.walk(PELICULAS):
+        usados = set()
+        videos = [f for f in sorted(archivos) if os.path.splitext(f)[1].lower() in VIDEO_EXTS
+                  and EP_RE.search(os.path.splitext(f)[0])]
+        subs = [f for f in sorted(archivos) if os.path.splitext(f)[1].lower() in EXTS - VIDEO_EXTS
+                and EP_RE.search(os.path.splitext(f)[0])]
+        for f in videos + subs:
+            if f in usados:
+                continue
+            ruta = os.path.join(raiz, f)
+            base, ext = os.path.splitext(f)
+            es_video = ext.lower() in VIDEO_EXTS
+            acompanantes = [a for a in sorted(archivos) if es_video and a != f and a.startswith(base + ".")
+                            and a not in usados] if es_video else []
+            try:
+                if min(ahora - os.path.getmtime(os.path.join(raiz, x)) for x in [f] + acompanantes) < MIN_EDAD:
+                    continue  # todavía se está escribiendo
+            except FileNotFoundError:
+                continue
+            m = EP_RE.search(base)
+            temporada = int(m.group(1) or m.group(3))
+            episodio = int(m.group(2) or m.group(4))
+            nombre = limpiar_nombre(base[:m.start()])
+            if not nombre:
+                # nombre después del episodio: "[TIF]_S01_E08_The_Mentalist_720p_10bit.mkv"
+                nombre = nombre_despues(base, m)
+            if not nombre:
+                # nombre vacío (ej. "S02E05.mkv" dentro de una carpeta con el nombre de la serie)
+                nombre = limpiar_nombre(os.path.basename(raiz)) if raiz != PELICULAS else ""
+            if not nombre:
+                print(f"?? no sé de qué serie es: {ruta}")
+                continue
+            serie = carpeta_serie(nombre)
+            destino_dir = os.path.join(SERIES, serie, f"Season {temporada:02d}")
+            nuevo = f"{serie} - S{temporada:02d}E{episodio:02d}"
+            sufijo = "" if es_video else sufijo_idioma(base)
+            destino = os.path.join(destino_dir, nuevo + sufijo + ext.lower())
+            if os.path.exists(destino):
+                print(f"ya existe, lo dejo en peliculas/: {ruta}  (ya hay {serie}/Season {temporada:02d}/{os.path.basename(destino)})")
+                continue
+            print(f"{'[prueba] ' if prueba else ''}{f}  ->  {serie}/Season {temporada:02d}/{os.path.basename(destino)}")
+            usados.add(f)
+            movidos += 1
+            if not prueba:
+                os.makedirs(destino_dir, exist_ok=True)
+                shutil.move(ruta, destino)
+                registrar(ruta, destino)
+            for a in acompanantes:
+                usados.add(a)
+                dest_a = os.path.join(destino_dir, nuevo + a[len(base):])
+                if os.path.exists(dest_a):
+                    print(f"ya existe, lo dejo en peliculas/: {a}")
+                    continue
+                print(f"{'[prueba] ' if prueba else ''}    {a}  ->  {os.path.basename(dest_a)}")
+                if not prueba:
+                    shutil.move(os.path.join(raiz, a), dest_a)
+                    registrar(os.path.join(raiz, a), dest_a)
+        # borra carpetas que quedaron vacías dentro de peliculas/ (si queda basura, se queda)
+        if not prueba and raiz != PELICULAS:
+            try:
+                os.rmdir(raiz)
+            except OSError:
+                pass
+    movidos += acomodar_capitulos(prueba, ahora)
+    if movidos and not prueba and CAMBIOS:
+        avisar_jellyfin()
+
+
+if __name__ == "__main__":
+    # una sola ejecución a la vez (el .path, el .timer y una corrida a mano pueden coincidir)
+    _candado = open(os.path.expanduser("~/bots/.organizar-series.lock"), "w")
+    try:
+        fcntl.flock(_candado, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("ya hay otra ejecución en curso; salgo")
+        sys.exit(0)
+    main()

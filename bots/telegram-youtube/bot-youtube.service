@@ -1,0 +1,23 @@
+[Unit]
+Description=Bot de Telegram: YouTube/SoundCloud -> Navidrome y Jellyfin
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+User=<USUARIO>
+Group=<USUARIO>
+WorkingDirectory=/home/<USUARIO>/bots/youtube
+EnvironmentFile=/home/<USUARIO>/bots/youtube/.env
+Environment=PATH=/home/<USUARIO>/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/bin
+Environment=HOME=/home/<USUARIO>
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /home/<USUARIO>/bots/youtube/bot.py
+Restart=always
+RestartSec=10
+# Baja prioridad para no trabar Jellyfin/Navidrome mientras descarga
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+[Install]
+WantedBy=multi-user.target

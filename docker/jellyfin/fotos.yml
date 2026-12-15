@@ -1,0 +1,40 @@
+# RM Movies · Subida de fotos y acomodo de series
+#
+# Va junto al docker-compose de Jellyfin. Cambia las rutas marcadas con <<<
+# (ver INSTALAR.md para saber cuáles son).
+#
+# Arrancar:  docker compose -f fotos.yml up -d
+# No toca Jellyfin ni el bot de Telegram: es un contenedor aparte.
+
+services:
+  rm-fotos:
+    # python + fpcalc (chromaprint) para detectar las intros por el audio
+    build:
+      context: ./rmapp                     # carpeta chica: no manda nada pesado al construir
+      dockerfile_inline: |
+        FROM python:3.12-alpine
+        RUN apk add --no-cache chromaprint ffmpeg
+    image: rm-fotos:local
+    container_name: rm-fotos
+    restart: unless-stopped
+    user: "1000:1000"             # mismo usuario que Jellyfin: así puede borrar lo que se sube
+    network_mode: host            # así llega a Jellyfin en 127.0.0.1:8096 y escucha en :8097
+    command: ["python", "-u", "/app/fotos.py"]
+    environment:
+      JELLYFIN_URL: "http://127.0.0.1:8096"
+      PHOTOS_DIR: "/fotos"
+      JELLYFIN_PHOTOS_DIR: "/fotos"        # ruta de las fotos dentro de Jellyfin
+      OWNER_USER: "<USUARIO_JELLYFIN>"           # tu usuario de Jellyfin (exacto)
+      SUBFOLDER: "Desde el telefono"
+      MOVIES_DIR: "/media/peliculas"       # mismas rutas que ve Jellyfin
+      SERIES_DIR: "/media/series"
+      AUTO_SERIES: "0"                     # capítulos SxxEyy que caigan en películas -> series solos
+      APP_DIR: "/rmapp"                    # APK para actualizar la app + duración de intros
+      AUTO_INTROS: "1"                     # detectar intros solas (una vez por capítulo)
+      PORT: "8097"
+      TZ: "America/Mexico_City"
+    volumes:
+      - ./fotos.py:/app/fotos.py:ro
+      - /srv/datos/fotos:/fotos            # carpeta real de tus fotos en el servidor
+      - /srv/datos/media:/media            # películas y series (para acomodar capítulos)
+      - ./rmapp:/rmapp                     # RM-Movies.apk, version.json, intros.json

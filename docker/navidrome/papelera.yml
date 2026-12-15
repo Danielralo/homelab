@@ -1,0 +1,30 @@
+# RM Music · Papelera  (para /srv/docker/navidrome)
+#
+# Arrancar (desde /srv/docker/navidrome):
+#   docker compose -p navidrome -f papelera.yml up -d
+# Usa el mismo proyecto "navidrome" para compartir red con el contenedor de Navidrome.
+
+services:
+  papelera:
+    image: python:3.12-alpine
+    container_name: rm-papelera
+    restart: unless-stopped
+    command: ["python", "-u", "/app/papelera.py"]
+    ports:
+      - "4534:4534"
+    environment:
+      NAVIDROME_URL: "http://navidrome:4533"
+      NAVIDROME_DB: "/navidrome-data/navidrome.db"
+      MUSIC_DIRS: "/music,/usuario3,/usuario2"
+      TRASH_DIR: "/trash"
+      TRASH_DAYS: "30"
+      DATA_DIR: "/data"
+      TZ: "America/Mexico_City"
+    volumes:
+      - ./papelera.py:/app/papelera.py:ro
+      - /srv/datos/musica:/music
+      - /srv/datos/usuario3:/usuario3
+      - /srv/datos/usuario2:/usuario2
+      - ./data:/navidrome-data
+      - ./papelera:/trash
+      - ./rm-data:/data

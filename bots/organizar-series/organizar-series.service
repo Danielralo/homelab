@@ -1,0 +1,9 @@
+[Unit]
+Description=Mueve episodios de peliculas/ a series/ para Jellyfin
+
+[Service]
+Type=oneshot
+User=<USUARIO>
+EnvironmentFile=-/home/<USUARIO>/bots/youtube/.env
+ExecStart=/usr/bin/python3 /home/<USUARIO>/bots/organizar-series
+Nice=10

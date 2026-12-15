@@ -1,0 +1,14 @@
+[Unit]
+Description=Bot de Telegram para guardar peliculas reenviadas en Jellyfin
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=<USUARIO>
+WorkingDirectory=/home/<USUARIO>/bot_jellyfin
+ExecStart=/home/<USUARIO>/bot_jellyfin/venv/bin/python /home/<USUARIO>/bot_jellyfin/bot_reenvio.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
